@@ -4125,13 +4125,37 @@ def _ha_rest_get(path: str, timeout: int = 30):
     return True, response
 
 
+def _ha_supervisor_get(endpoint: str, text: bool = False):
+    """Call a Supervisor endpoint. Tries the REST proxy first, then the WebSocket
+    supervisor/api command. Returns (ok, data_or_error). data is the parsed
+    "data" object, or the raw log text when text=True."""
+    ok, response = _ha_rest_get(f"/api/hassio{endpoint}")
+    if ok:
+        if text:
+            return True, response.text
+        try:
+            return True, response.json().get("data")
+        except Exception as exc:
+            return False, f"Unexpected Supervisor response: {exc}"
+    rest_error = response
+    message = {"type": "supervisor/api", "endpoint": endpoint, "method": "get"}
+    if text:
+        message["return_text"] = True
+    ok, result = _ha_ws_call(message, timeout=30)
+    if not ok and text:
+        ok, result = _ha_ws_call({"type": "supervisor/api", "endpoint": endpoint, "method": "get"}, timeout=30)
+    if ok:
+        return True, result
+    return False, f"REST proxy: {rest_error}; WebSocket supervisor/api: {result}"
+
+
 def _ha_addon_list():
     """Return (ok, list_of_addon_dicts_or_error)."""
-    ok, response = _ha_rest_get("/api/hassio/addons")
+    ok, data = _ha_supervisor_get("/addons")
     if not ok:
-        return False, f"Could not list add-ons (is this Home Assistant OS or Supervised?): {response}"
+        return False, f"Could not list add-ons (is this Home Assistant OS or Supervised?): {data}"
     try:
-        return True, response.json()["data"]["addons"]
+        return True, data["addons"]
     except Exception as exc:
         return False, f"Unexpected add-on list format: {exc}"
 
@@ -4182,13 +4206,13 @@ def get_ha_addon_logs(addon: str, lines: int = 100, contains: str = "") -> str:
         names = ", ".join(str(a.get("slug")) for a in match)
         return f"{addon!r} matches more than one add-on: {names}. Use the exact slug."
     slug = match[0]["slug"]
-    ok, response = _ha_rest_get(f"/api/hassio/addons/{slug}/logs")
+    ok, raw = _ha_supervisor_get(f"/addons/{slug}/logs", text=True)
     if not ok:
-        return f"Could not read logs for {slug}: {response}"
+        return f"Could not read logs for {slug}: {raw}"
 
     import re
 
-    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", response.text)
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw if isinstance(raw, str) else str(raw))
     all_lines = [line for line in text.splitlines() if line.strip()]
     needle = contains.strip().lower()
     if needle:
@@ -4404,14 +4428,15 @@ def list_z2m_devices(contains: str = "", base_topic: str = "zigbee2mqtt") -> str
 
 
 @mcp.tool()
-def get_z2m_device(device: str, base_topic: str = "zigbee2mqtt") -> str:
+def get_z2m_device(device_name: str, base_topic: str = "zigbee2mqtt") -> str:
     """Show one Zigbee2MQTT device in detail, including its firmware and update state.
 
-    device is the friendly name, the IEEE address, or a unique part of the name.
+    device_name is the friendly name, the IEEE address, or a unique part of the name.
     Shows model, vendor, power source, interview status, firmware identifiers,
     whether Zigbee2MQTT supports OTA for it, and the latest state message
     (which includes the update block when Zigbee2MQTT publishes one). Read-only.
     """
+    device = device_name
     ok, devices = _z2m_devices(base_topic)
     if not ok:
         return devices
@@ -4452,10 +4477,10 @@ def get_z2m_device(device: str, base_topic: str = "zigbee2mqtt") -> str:
 
 
 @mcp.tool()
-def check_z2m_device_update(device: str, base_topic: str = "zigbee2mqtt") -> str:
+def check_z2m_device_update(device_name: str, base_topic: str = "zigbee2mqtt") -> str:
     """Ask Zigbee2MQTT whether a firmware update is available for one device.
 
-    device is the friendly name, IEEE address, or a unique part of the name.
+    device_name is the friendly name, IEEE address, or a unique part of the name.
     This only CHECKS; it does not install anything. It sends Zigbee2MQTT's
     bridge/request/device/ota_update/check request and returns the reply, or
     Zigbee2MQTT's error message, which is often the real reason an update
@@ -4463,6 +4488,8 @@ def check_z2m_device_update(device: str, base_topic: str = "zigbee2mqtt") -> str
     for the check to succeed.
     """
     import time
+
+    device = device_name
 
     ok, devices = _z2m_devices(base_topic)
     if not ok:
