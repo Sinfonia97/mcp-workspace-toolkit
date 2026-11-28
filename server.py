@@ -4582,6 +4582,120 @@ def watch_z2m_log(seconds: int = 20, contains: str = "", level: str = "", base_t
     return f"{len(lines)} log message(s) in {listen} seconds:\n" + "\n".join(lines)
 
 
+def _net_global_prefixes(addresses):
+    """Distinct /64 prefixes of the global IPv6 addresses in a list like ['2600:1:2:3::5/64']."""
+    import ipaddress
+
+    prefixes = []
+    for entry in addresses or []:
+        try:
+            iface = ipaddress.ip_interface(str(entry))
+        except ValueError:
+            continue
+        if iface.version != 6 or not iface.ip.is_global:
+            continue
+        net = str(ipaddress.ip_network((iface.ip, 64), strict=False))
+        if net not in prefixes:
+            prefixes.append(net)
+    return prefixes
+
+
+def _net_family_line(label, fam):
+    if not fam:
+        return f"  {label}: none"
+    parts = [f"method={fam.get('method')}"]
+    for key in ("addr_gen_mode", "ip6_privacy"):
+        if fam.get(key) is not None:
+            parts.append(f"{key}={fam.get(key)}")
+    parts.append(f"addresses={fam.get('address') or []}")
+    parts.append(f"gateway={fam.get('gateway')}")
+    parts.append(f"DNS={fam.get('nameservers') or []}")
+    parts.append(f"ready={fam.get('ready')}")
+    return f"  {label}: " + ", ".join(parts)
+
+
+@mcp.tool()
+def get_ha_network_info() -> str:
+    """Show Home Assistant's own network state: addresses, DNS servers, internet and Nabu Casa cloud status.
+
+    Read-only. Reads the Supervisor's network, DNS and supervisor info plus the
+    Home Assistant Cloud status. For each adapter it lists IPv4 and IPv6
+    addresses, gateways and DNS servers, and it points out two warning signs for
+    IPv6 trouble: more than one global IPv6 /64 prefix on the same adapter (a
+    possibly stale address) and an IPv6 DNS server whose prefix the adapter no
+    longer has. Also shows the cloud connection state and the last disconnect
+    reason, which is the first thing to check when voice assistants stop
+    responding. Only works on Home Assistant OS or Supervised installs.
+    """
+    import ipaddress
+
+    lines = []
+    ok, net = _ha_supervisor_get("/network/info")
+    if not ok:
+        lines.append(f"Network info unavailable: {net}")
+    else:
+        lines.append(
+            f"Host internet: {net.get('host_internet')}, Supervisor internet: {net.get('supervisor_internet')}"
+        )
+        for adapter in net.get("interfaces", []):
+            flags = [adapter.get("type", "?")]
+            if adapter.get("primary"):
+                flags.append("primary")
+            flags.append("connected" if adapter.get("connected") else "not connected")
+            if not adapter.get("enabled", True):
+                flags.append("disabled")
+            lines.append(f"Adapter {adapter.get('interface')} ({', '.join(flags)}), MAC {adapter.get('mac')}")
+            lines.append(_net_family_line("IPv4", adapter.get("ipv4")))
+            ipv6 = adapter.get("ipv6")
+            lines.append(_net_family_line("IPv6", ipv6))
+            if ipv6:
+                prefixes = _net_global_prefixes(ipv6.get("address"))
+                lines.append(f"  Global IPv6 /64 prefixes: {prefixes if prefixes else 'none'}")
+                if len(prefixes) > 1:
+                    lines.append("  WARNING: more than one global IPv6 prefix on this adapter (possible stale address).")
+                for server in ipv6.get("nameservers") or []:
+                    try:
+                        ip = ipaddress.ip_address(str(server))
+                    except ValueError:
+                        continue
+                    if ip.version == 6 and ip.is_global and prefixes:
+                        net64 = str(ipaddress.ip_network((ip, 64), strict=False))
+                        if net64 not in prefixes:
+                            lines.append(
+                                f"  WARNING: IPv6 DNS server {server} is in {net64}, which is not a prefix this adapter has."
+                            )
+
+    ok, dns = _ha_supervisor_get("/dns/info")
+    if not ok:
+        lines.append(f"DNS info unavailable: {dns}")
+    else:
+        lines.append(
+            f"Supervisor DNS: servers={dns.get('servers') or []}, locals={dns.get('locals') or []}, "
+            f"fallback={dns.get('fallback')}"
+        )
+
+    ok, sup = _ha_supervisor_get("/supervisor/info")
+    if ok and isinstance(sup, dict):
+        lines.append(
+            f"Supervisor: connectivity={sup.get('connectivity')}, healthy={sup.get('healthy')}, "
+            f"supported={sup.get('supported')}"
+        )
+
+    ok, cloud = _ha_ws_call({"type": "cloud/status"})
+    if not ok:
+        lines.append(f"Cloud status unavailable: {cloud}")
+    elif not cloud.get("logged_in"):
+        lines.append("Nabu Casa cloud: not logged in")
+    else:
+        lines.append(
+            f"Nabu Casa cloud: {cloud.get('cloud')}, last disconnect reason: "
+            f"{cloud.get('cloud_last_disconnect_reason')}, remote connected: {cloud.get('remote_connected')}, "
+            f"Alexa registered: {cloud.get('alexa_registered')}, Google registered: {cloud.get('google_registered')}, "
+            f"subscription active: {cloud.get('active_subscription')}"
+        )
+    return "\n".join(lines)
+
+
 # -----------------------------------------------------------------------
 # Entry point.
 #
