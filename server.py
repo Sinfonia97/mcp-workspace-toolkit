@@ -4002,6 +4002,101 @@ def remove_ha_config_entry(entry_id: str, dry_run: bool = True, force: bool = Fa
     )
 
 
+_RESOURCE_TYPES = ("module", "js", "css", "html")
+
+
+def _ha_list_resources():
+    """Return (ok, list_or_error) for the dashboard resources."""
+    return _ha_ws_call({"type": "lovelace/resources"})
+
+
+@mcp.tool()
+def list_ha_dashboard_resources(contains: str = "") -> str:
+    """List the dashboard resources (the custom card JavaScript/CSS files Home Assistant loads).
+
+    This is the list under a dashboard's three-dot menu > Resources. contains
+    is an optional case-insensitive filter on the URL, e.g. "simple-thermostat".
+    Read-only. Use it to find the resource_id that remove_ha_dashboard_resource
+    needs. Note that a resource is only the file registration; whether any card
+    uses it must be checked separately with search_entity_references.
+    """
+    ok, items = _ha_list_resources()
+    if not ok:
+        return f"Could not list dashboard resources: {items}"
+    wanted = contains.strip().lower()
+    rows = [r for r in items if not wanted or wanted in str(r.get("url", "")).lower()]
+    if not rows:
+        return f"No dashboard resources found{' containing ' + repr(contains) if contains else ''}."
+    rows.sort(key=lambda r: str(r.get("url", "")).lower())
+    lines = [f"{r.get('id')} | {r.get('type')} | {r.get('url')}" for r in rows]
+    return f"{len(lines)} dashboard resource(s):\n" + "\n".join(lines)
+
+
+@mcp.tool()
+def remove_ha_dashboard_resource(resource_id: str, dry_run: bool = True) -> str:
+    """Remove one dashboard resource registration by its resource_id.
+
+    resource_id comes from list_ha_dashboard_resources. This only unregisters
+    the file from the dashboard; it does NOT delete the file from disk. Any
+    card of that type still used in a dashboard will stop rendering, so check
+    first with search_entity_references (for example "custom:card-name").
+
+    dry_run controls whether anything is removed:
+      - True (default): change nothing, show which resource would be removed.
+        Always do this first and show the user.
+      - False: remove the resource.
+    """
+    ok, items = _ha_list_resources()
+    if not ok:
+        return f"Could not list dashboard resources: {items}"
+    item = next((r for r in items if r.get("id") == resource_id), None)
+    if item is None:
+        return f"No dashboard resource with id {resource_id!r}. Use list_ha_dashboard_resources to find it."
+    summary = f"{item.get('id')} | {item.get('type')} | {item.get('url')}"
+    if dry_run:
+        return (
+            f"DRY RUN. Nothing was removed. Would unregister:\n  {summary}\n\n"
+            f"The file on disk is not deleted. Call again with dry_run=False to remove the registration."
+        )
+    ok, result = _ha_ws_call({"type": "lovelace/resources/delete", "resource_id": resource_id})
+    if not ok:
+        return f"Remove failed: {result}"
+    return f"Removed dashboard resource {summary}. Refresh the browser to stop loading it."
+
+
+@mcp.tool()
+def add_ha_dashboard_resource(url: str, res_type: str = "module", dry_run: bool = True) -> str:
+    """Register a new dashboard resource (a custom card JS or CSS file).
+
+    url is the path Home Assistant serves, e.g.
+    "/local/community/my-card/my-card.js". res_type is "module" (default, for
+    modern cards), "js", "css" or "html". A URL that is already registered is
+    refused, so this never creates duplicates.
+
+    dry_run controls whether anything is added:
+      - True (default): change nothing, show what would be added.
+      - False: add the resource.
+    """
+    if res_type not in _RESOURCE_TYPES:
+        return f"Refusing: res_type must be one of {', '.join(_RESOURCE_TYPES)} (got {res_type!r})."
+    if not url.startswith("/") and not url.startswith("http"):
+        return f"Refusing: url should start with '/' or 'http' (got {url!r})."
+    ok, items = _ha_list_resources()
+    if not ok:
+        return f"Could not list dashboard resources: {items}"
+    base = url.split("?")[0]
+    clash = next((r for r in items if str(r.get("url", "")).split("?")[0] == base), None)
+    if clash:
+        return f"Refusing: {base} is already registered as {clash.get('id')} ({clash.get('url')})."
+    if dry_run:
+        return f"DRY RUN. Nothing was added. Would register: {res_type} | {url}\n\nCall again with dry_run=False to add it."
+    ok, result = _ha_ws_call({"type": "lovelace/resources/create", "res_type": res_type, "url": url})
+    if not ok:
+        return f"Add failed: {result}"
+    new_id = result.get("id") if isinstance(result, dict) else None
+    return f"Added dashboard resource {new_id} | {res_type} | {url}. Refresh the browser to load it."
+
+
 # -----------------------------------------------------------------------
 # Entry point.
 #
