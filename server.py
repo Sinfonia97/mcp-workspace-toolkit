@@ -1071,7 +1071,10 @@ def search_entity_references(entity_id: str, subfolder: str = "", max_results: i
             except (UnicodeDecodeError, OSError):
                 continue  # skip unreadable files silently
 
-            rel_path = file_path.relative_to(ALLOWED_BASE_DIR)
+            try:
+                rel_path = file_path.relative_to(DEFAULT_BASE_DIR)
+            except ValueError:
+                rel_path = file_path
 
             if is_lovelace_storage:
                 # Try real JSON parsing so results say WHAT kind of thing
@@ -3647,6 +3650,356 @@ Home Assistant setup conventions for this project:
   inside ui_lovelace_minimalist/) is EMPTY — a harmless leftover from
   before dashboards were split out; not in active use.
 """
+
+
+# -----------------------------------------------------------------------
+# Entity registry tools: areas, rename, and removal of orphaned entries.
+# Mutating tools default to dry_run=True and show before/after.
+# -----------------------------------------------------------------------
+def _ha_get_state(entity_id: str):
+    """Look up an entity's live state over REST. Returns (reachable, state_or_None).
+
+    A 404 means the entity has no state at all (reachable=True, state=None).
+    Any other failure returns reachable=False, so callers never mistake an
+    outage for "this entity does not exist".
+    """
+    if not HA_URL or not HA_TOKEN:
+        return False, None
+    try:
+        response = requests.get(
+            f"{HA_URL}/api/states/{entity_id}",
+            headers={"Authorization": f"Bearer {HA_TOKEN}"},
+            timeout=10,
+        )
+    except Exception:
+        return False, None
+    if response.status_code == 200:
+        return True, response.json()
+    if response.status_code == 404:
+        return True, None
+    return False, None
+
+
+def _ha_resolve_area(area: str):
+    """Turn an area name or area_id into (area_id, error_message).
+
+    Matching is case-insensitive. Exactly one of the two return values is
+    None: either the area was found, or there is an error to show.
+    """
+    ok, areas = _ha_ws_call({"type": "config/area_registry/list"})
+    if not ok:
+        return None, f"Could not list areas: {areas}"
+    wanted = area.strip().lower()
+    matches = [
+        a for a in areas
+        if str(a.get("area_id", "")).lower() == wanted
+        or str(a.get("name", "")).strip().lower() == wanted
+    ]
+    if not matches:
+        known = ", ".join(sorted(str(a.get("name", "?")) for a in areas))
+        return None, f"No area matches '{area}'. Known areas: {known}"
+    if len(matches) > 1:
+        return None, f"'{area}' matches more than one area. Use the exact area_id instead."
+    return matches[0]["area_id"], None
+
+
+@mcp.tool()
+def list_ha_areas() -> str:
+    """List every Home Assistant area with its area_id and display name.
+
+    Use this to look up valid area names before calling update_ha_entity
+    with its area argument.
+    """
+    ok, areas = _ha_ws_call({"type": "config/area_registry/list"})
+    if not ok:
+        return f"Could not list areas: {areas}"
+    if not areas:
+        return "No areas are defined in Home Assistant."
+    rows = sorted(areas, key=lambda a: str(a.get("name", "")).lower())
+    lines = [f"{a.get('area_id')}: {a.get('name')}" for a in rows]
+    return f"{len(lines)} area(s):\n" + "\n".join(lines)
+
+
+@mcp.tool()
+def get_ha_entity_registry_entry(entity_id: str) -> str:
+    """Show an entity's registry entry: ID, name, area, device, integration, and overrides.
+
+    entity_id is the full ID, e.g. "binary_sensor.konnected_59c255_zone_1".
+    Works for entities that are live and for restored placeholders left
+    behind by a removed integration. Read-only. Use it before
+    update_ha_entity or remove_ha_entity to see exactly what an entry is.
+    """
+    ok, entry = _ha_ws_call({"type": "config/entity_registry/get", "entity_id": entity_id})
+    if not ok:
+        return f"Could not read the registry entry for {entity_id}: {entry}"
+    return json.dumps(entry, indent=2, default=str)
+
+
+@mcp.tool()
+def update_ha_entity(
+    entity_id: str,
+    new_entity_id: str = "",
+    name: str = "",
+    area: str = "",
+    device_class: str = "",
+    dry_run: bool = True,
+) -> str:
+    """Rename an entity's ID and/or change its display name, area, or device class.
+
+    entity_id is the entity to change. Every other argument is optional;
+    leave one empty to keep its current value (at least one is required):
+      - new_entity_id: the new full ID. It must keep the same domain
+        (binary_sensor.x stays binary_sensor.y) and must not already exist
+        in the registry or have a live state.
+      - name: display name override, e.g. "Front Door".
+      - area: an area name or area_id (see list_ha_areas).
+      - device_class: device class override, e.g. "door" or "window".
+
+    dry_run controls whether anything is written:
+      - True (default): change nothing, show exactly what would change.
+        Always do this first and show the user the result.
+      - False: apply the change in Home Assistant's entity registry.
+
+    Important: Home Assistant does NOT rewrite references to the old ID in
+    YAML, automations, templates, dashboards, or Node-RED. After a rename,
+    use search_entity_references and search_node_red_flows with the old ID.
+    """
+    ok, entry = _ha_ws_call({"type": "config/entity_registry/get", "entity_id": entity_id})
+    if not ok:
+        return f"Could not read the registry entry for {entity_id}: {entry}"
+
+    payload = {"type": "config/entity_registry/update", "entity_id": entity_id}
+    changes = []
+
+    if new_entity_id and new_entity_id != entity_id:
+        if new_entity_id.split(".")[0] != entity_id.split(".")[0]:
+            return (
+                f"Refusing: new_entity_id must keep the domain "
+                f"'{entity_id.split('.')[0]}' (got '{new_entity_id}')."
+            )
+        taken, _ = _ha_ws_call({"type": "config/entity_registry/get", "entity_id": new_entity_id})
+        if taken:
+            return (
+                f"Refusing: {new_entity_id} already exists in the entity registry. "
+                f"Remove or rename that entry first."
+            )
+        reachable, live = _ha_get_state(new_entity_id)
+        if not reachable:
+            return f"Refusing: could not check whether {new_entity_id} is already in use."
+        if live is not None:
+            return f"Refusing: {new_entity_id} already has a live state in Home Assistant."
+        payload["new_entity_id"] = new_entity_id
+        changes.append(f"entity_id: {entity_id} -> {new_entity_id}")
+
+    if name:
+        payload["name"] = name
+        changes.append(
+            f"name: {entry.get('name')!r} -> {name!r} "
+            f"(integration's original name: {entry.get('original_name')!r})"
+        )
+
+    if area:
+        area_id, error = _ha_resolve_area(area)
+        if error:
+            return error
+        payload["area_id"] = area_id
+        changes.append(f"area_id: {entry.get('area_id')!r} -> {area_id!r}")
+
+    if device_class:
+        payload["device_class"] = device_class
+        changes.append(f"device_class: {entry.get('device_class')!r} -> {device_class!r}")
+
+    if not changes:
+        return "Nothing to change: pass at least one of new_entity_id, name, area, or device_class."
+
+    if dry_run:
+        return (
+            f"DRY RUN. Nothing was changed. Would update {entity_id}:\n  "
+            + "\n  ".join(changes)
+            + "\n\nCall again with dry_run=False to apply."
+        )
+
+    ok, result = _ha_ws_call(payload)
+    if not ok:
+        return f"Update failed: {result}"
+    updated = (result or {}).get("entity_entry", {}) if isinstance(result, dict) else {}
+    return (
+        f"Updated {entity_id}:\n  "
+        + "\n  ".join(changes)
+        + f"\nNow: entity_id={updated.get('entity_id', new_entity_id or entity_id)}, "
+        f"name={updated.get('name')!r}, area_id={updated.get('area_id')!r}"
+        + "\n\nReminder: references to the old ID in YAML, templates, dashboards, "
+        "and Node-RED are not updated automatically."
+    )
+
+
+@mcp.tool()
+def remove_ha_entity(entity_id: str, dry_run: bool = True, force: bool = False) -> str:
+    """Remove an entity from Home Assistant's entity registry.
+
+    Intended for orphaned entries: restored placeholders (state
+    "unavailable" with the attribute restored=true) left behind by an
+    integration that no longer exists. Removal cannot be undone, although
+    recorded history is not deleted.
+
+    dry_run controls whether anything is removed:
+      - True (default): change nothing, show what the entry is and whether
+        it would be removed. Always do this first and show the user.
+      - False: remove the registry entry.
+
+    Safety: this tool refuses to remove an entity that is live (has a state
+    other than a restored placeholder), the same protection the Home
+    Assistant UI applies. force=True overrides that. Only use force when the
+    user has explicitly asked to remove a live entity.
+    """
+    ok, entry = _ha_ws_call({"type": "config/entity_registry/get", "entity_id": entity_id})
+    if not ok:
+        return f"Could not read the registry entry for {entity_id}: {entry}"
+
+    reachable, state = _ha_get_state(entity_id)
+    if not reachable:
+        return f"Refusing: could not check the live state of {entity_id}, so I cannot tell if it is safe to remove."
+
+    attributes = (state or {}).get("attributes", {})
+    orphaned = state is None or bool(attributes.get("restored"))
+    summary = (
+        f"{entity_id}: platform={entry.get('platform')}, "
+        f"original_name={entry.get('original_name')!r}, name={entry.get('name')!r}, "
+        f"state={(state or {}).get('state', 'no state')}, restored={attributes.get('restored', False)}"
+    )
+
+    if not orphaned and not force:
+        return (
+            f"Refusing to remove a live entity.\n  {summary}\n"
+            f"Only restored placeholders (or entities with no state) are removed by default. "
+            f"Use force=True only if the user explicitly asked to remove this live entity."
+        )
+
+    if dry_run:
+        return (
+            f"DRY RUN. Nothing was removed. Would remove:\n  {summary}\n\n"
+            f"Call again with dry_run=False to remove it. This cannot be undone."
+        )
+
+    ok, result = _ha_ws_call({"type": "config/entity_registry/remove", "entity_id": entity_id})
+    if not ok:
+        return f"Remove failed: {result}"
+    return f"Removed {entity_id} from the entity registry."
+
+
+@mcp.tool()
+def list_ha_config_entries(domain: str = "") -> str:
+    """List Home Assistant integrations (config entries) with their entry_id and state.
+
+    This is the "Settings > Devices & Services" list. domain is optional and
+    filters to one integration, e.g. "konnected" or "weatherdotcom". Leave it
+    empty to list everything. Read-only. Use it to find the entry_id that
+    remove_ha_config_entry needs, and to see which entries are in a failed state.
+    """
+    message = {"type": "config_entries/get"}
+    if domain:
+        message["domain"] = domain
+    ok, entries = _ha_ws_call(message)
+    if not ok:
+        return f"Could not list config entries: {entries}"
+    if not entries:
+        return f"No config entries found{' for domain ' + repr(domain) if domain else ''}."
+    rows = sorted(entries, key=lambda e: (str(e.get("domain", "")), str(e.get("title", ""))))
+    lines = [
+        f"{e.get('entry_id')} | {e.get('domain')} | {e.get('title')!r} | "
+        f"state={e.get('state')} | source={e.get('source')}"
+        + (f" | disabled_by={e.get('disabled_by')}" if e.get("disabled_by") else "")
+        for e in rows
+    ]
+    return f"{len(lines)} config entr{'y' if len(lines) == 1 else 'ies'}:\n" + "\n".join(lines)
+
+
+@mcp.tool()
+def remove_ha_config_entry(entry_id: str, dry_run: bool = True, force: bool = False) -> str:
+    """Remove (delete) an integration from Home Assistant by its config entry ID.
+
+    entry_id comes from list_ha_config_entries. This is the same as choosing
+    Delete on the integration in Settings > Devices & Services. It also
+    removes the devices and entities the integration owns, and cannot be undone.
+
+    dry_run controls whether anything is removed:
+      - True (default): change nothing. Show the entry and every entity in the
+        entity registry that belongs to it. Always do this first and show the
+        user the result.
+      - False: delete the entry.
+
+    Safety: the dry run lists owned entities and marks which are live (have a
+    real state) versus restored placeholders. If any owned entity is live, a
+    real removal is refused unless force=True. Only use force when the user
+    has explicitly confirmed. Pass dry_run=False only after the user has
+    seen the dry run.
+    """
+    ok, entries = _ha_ws_call({"type": "config_entries/get"})
+    if not ok:
+        return f"Could not list config entries: {entries}"
+    entry = next((e for e in entries if e.get("entry_id") == entry_id), None)
+    if entry is None:
+        return f"No config entry with entry_id {entry_id!r}. Use list_ha_config_entries to find it."
+
+    ok, registry = _ha_ws_call({"type": "config/entity_registry/list"})
+    if not ok:
+        return f"Refusing: could not read the entity registry to check what this entry owns: {registry}"
+    owned = [r for r in registry if r.get("config_entry_id") == entry_id]
+
+    live = []
+    for r in owned:
+        reachable, state = _ha_get_state(r["entity_id"])
+        if not reachable:
+            return f"Refusing: could not check the live state of {r['entity_id']}."
+        if state is not None and not (state.get("attributes") or {}).get("restored"):
+            live.append(r["entity_id"])
+
+    summary = (
+        f"{entry.get('domain')} | {entry.get('title')!r} | state={entry.get('state')} | "
+        f"owns {len(owned)} registry entit{'y' if len(owned) == 1 else 'ies'}, {len(live)} live"
+    )
+    listing = "\n".join(f"    {r['entity_id']}" + ("  (LIVE)" if r["entity_id"] in live else "") for r in owned[:40])
+    if len(owned) > 40:
+        listing += f"\n    ... and {len(owned) - 40} more"
+
+    if dry_run:
+        warn = (
+            f"\n\nWARNING: {len(live)} owned entit{'y is' if len(live) == 1 else 'ies are'} live. "
+            f"Removing the entry deletes them."
+            if live else ""
+        )
+        return (
+            f"DRY RUN. Nothing was removed. Would remove:\n  {summary}\n"
+            + (f"  Owned entities:\n{listing}\n" if owned else "  Owned entities: none\n")
+            + warn
+            + "\n\nCall again with dry_run=False to remove it. This cannot be undone."
+        )
+
+    if live and not force:
+        return (
+            f"Refusing: {len(live)} owned entit{'y is' if len(live) == 1 else 'ies are'} live "
+            f"({', '.join(live[:5])}). Use force=True only if the user explicitly confirmed."
+        )
+    if not HA_URL or not HA_TOKEN:
+        return "Refusing: HA_URL or HA_TOKEN is not configured."
+    try:
+        response = requests.delete(
+            f"{HA_URL}/api/config/config_entries/entry/{entry_id}",
+            headers={"Authorization": f"Bearer {HA_TOKEN}"},
+            timeout=30,
+        )
+    except Exception as exc:
+        return f"Remove failed: {exc}"
+    if response.status_code != 200:
+        return f"Remove failed: HTTP {response.status_code} {response.text[:300]}"
+    try:
+        restart = bool(response.json().get("require_restart"))
+    except ValueError:
+        restart = False
+    return (
+        f"Removed config entry {summary}."
+        + (" Home Assistant says a restart is required to finish." if restart else " No restart required.")
+    )
 
 
 # -----------------------------------------------------------------------
