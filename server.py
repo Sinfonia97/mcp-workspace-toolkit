@@ -4098,6 +4098,464 @@ def add_ha_dashboard_resource(url: str, res_type: str = "module", dry_run: bool 
 
 
 # -----------------------------------------------------------------------
+# Add-on logs and Zigbee2MQTT bridge tools.
+#
+# Add-on tools use Home Assistant's Supervisor proxy (/api/hassio/...) with
+# the same long-lived token as everything else. Zigbee2MQTT tools talk to
+# Zigbee2MQTT through Home Assistant's own MQTT connection (the mqtt/subscribe
+# and mqtt/publish WebSocket commands), so no separate MQTT password is needed.
+# -----------------------------------------------------------------------
+_MQTT_SETTLE_SECONDS = 0.5
+
+
+def _ha_rest_get(path: str, timeout: int = 30):
+    """GET a Home Assistant REST path. Returns (ok, response_or_error_message)."""
+    if not HA_URL or not HA_TOKEN:
+        return False, "HA_URL or HA_TOKEN is not configured in .env."
+    try:
+        response = requests.get(
+            f"{HA_URL}{path}",
+            headers={"Authorization": f"Bearer {HA_TOKEN}"},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return False, f"Request failed: {exc}"
+    if response.status_code != 200:
+        return False, f"HTTP {response.status_code}: {response.text[:300]}"
+    return True, response
+
+
+def _ha_addon_list():
+    """Return (ok, list_of_addon_dicts_or_error)."""
+    ok, response = _ha_rest_get("/api/hassio/addons")
+    if not ok:
+        return False, f"Could not list add-ons (is this Home Assistant OS or Supervised?): {response}"
+    try:
+        return True, response.json()["data"]["addons"]
+    except Exception as exc:
+        return False, f"Unexpected add-on list format: {exc}"
+
+
+@mcp.tool()
+def list_ha_addons() -> str:
+    """List the Home Assistant add-ons with their slug, state and version.
+
+    Read-only. Use it to find the slug that get_ha_addon_logs needs, and to see
+    which add-ons are stopped or have an update available. Only works on Home
+    Assistant OS or Supervised installs, which have add-ons.
+    """
+    ok, addons = _ha_addon_list()
+    if not ok:
+        return addons
+    if not addons:
+        return "No add-ons are installed."
+    lines = []
+    for a in sorted(addons, key=lambda a: str(a.get("name", "")).lower()):
+        update = f" (update to {a.get('version_latest')})" if a.get("update_available") else ""
+        lines.append(f"{a.get('slug')} | {a.get('name')} | {a.get('state')} | {a.get('version')}{update}")
+    return f"{len(lines)} add-on(s):\n" + "\n".join(lines)
+
+
+@mcp.tool()
+def get_ha_addon_logs(addon: str, lines: int = 100, contains: str = "") -> str:
+    """Show the most recent log lines of a Home Assistant add-on.
+
+    addon is the slug from list_ha_addons, or the add-on name (a unique
+    case-insensitive part of the name also works, e.g. "zigbee2mqtt").
+    lines is how many of the newest lines to return (1 to 500, default 100).
+    contains is an optional case-insensitive filter applied before taking the
+    newest lines, e.g. "ota" or the device name. Read-only.
+    """
+    ok, addons = _ha_addon_list()
+    if not ok:
+        return addons
+    wanted = addon.strip().lower()
+    match = [a for a in addons if str(a.get("slug", "")).lower() == wanted]
+    if not match:
+        match = [a for a in addons if str(a.get("name", "")).lower() == wanted]
+    if not match:
+        match = [a for a in addons if wanted in str(a.get("name", "")).lower() or wanted in str(a.get("slug", "")).lower()]
+    if not match:
+        names = ", ".join(sorted(str(a.get("slug")) for a in addons))
+        return f"No add-on matches {addon!r}. Installed slugs: {names}"
+    if len(match) > 1:
+        names = ", ".join(str(a.get("slug")) for a in match)
+        return f"{addon!r} matches more than one add-on: {names}. Use the exact slug."
+    slug = match[0]["slug"]
+    ok, response = _ha_rest_get(f"/api/hassio/addons/{slug}/logs")
+    if not ok:
+        return f"Could not read logs for {slug}: {response}"
+
+    import re
+
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", response.text)
+    all_lines = [line for line in text.splitlines() if line.strip()]
+    needle = contains.strip().lower()
+    if needle:
+        all_lines = [line for line in all_lines if needle in line.lower()]
+    count = max(1, min(int(lines), 500))
+    shown = all_lines[-count:]
+    if not shown:
+        return f"No log lines found for {slug}" + (f" containing {contains!r}." if needle else ".")
+    header = f"{slug}: showing {len(shown)} of {len(all_lines)} matching line(s)"
+    return header + "\n" + "\n".join(shown)
+
+
+def _ha_mqtt_session(topics, seconds, publish=None, stop_when=None):
+    """Subscribe to MQTT topics through Home Assistant and collect messages.
+
+    topics: list of topic filters. seconds: how long to listen at most.
+    publish: optional (topic, payload_string) sent after the subscriptions are
+    active, so a reply on one of the topics is not missed. stop_when: optional
+    function(events) -> bool that ends the session early.
+    Returns (ok, events_or_error). Each event is a dict with topic, payload, retain.
+    """
+    import time
+
+    if not HA_URL or not HA_TOKEN:
+        return False, "HA_URL or HA_TOKEN is not configured in .env."
+    try:
+        import websocket
+    except ImportError:
+        return False, "The websocket-client package is not installed. Run: pip install -r requirements.txt"
+
+    ws_url = HA_URL.replace("https://", "wss://").replace("http://", "ws://") + "/api/websocket"
+    try:
+        ws = websocket.create_connection(ws_url, timeout=10)
+    except Exception as exc:
+        return False, f"Could not connect to Home Assistant WebSocket at {ws_url}: {exc}"
+
+    events = []
+    try:
+        hello = json.loads(ws.recv())
+        if hello.get("type") != "auth_required":
+            return False, f"Unexpected WebSocket handshake: {hello}"
+        ws.send(json.dumps({"type": "auth", "access_token": HA_TOKEN}))
+        auth_result = json.loads(ws.recv())
+        if auth_result.get("type") != "auth_ok":
+            return False, f"WebSocket authentication failed: {auth_result.get('message', auth_result)}"
+
+        sub_ids = set()
+        next_id = 1
+        for topic in topics:
+            ws.send(json.dumps({"id": next_id, "type": "mqtt/subscribe", "topic": topic}))
+            sub_ids.add(next_id)
+            next_id += 1
+        pending_acks = set(sub_ids)
+        publish_id = None
+        published = publish is None
+        deadline = time.monotonic() + seconds
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ws.settimeout(remaining)
+            try:
+                raw = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                break
+            msg = json.loads(raw)
+            kind = msg.get("type")
+            if kind == "result":
+                if not msg.get("success", False):
+                    error = msg.get("error", {})
+                    return False, f"Home Assistant rejected the MQTT command: {error.get('message', error)}"
+                pending_acks.discard(msg.get("id"))
+                if not published and not pending_acks:
+                    time.sleep(_MQTT_SETTLE_SECONDS)
+                    publish_id = next_id
+                    ws.send(json.dumps({
+                        "id": publish_id, "type": "mqtt/publish",
+                        "topic": publish[0], "payload": publish[1],
+                    }))
+                    published = True
+                    deadline += _MQTT_SETTLE_SECONDS
+            elif kind == "event" and msg.get("id") in sub_ids:
+                event = msg.get("event") or {}
+                events.append({
+                    "topic": event.get("topic"),
+                    "payload": event.get("payload"),
+                    "retain": event.get("retain"),
+                })
+                if stop_when and stop_when(events):
+                    break
+        return True, events
+    except Exception as exc:
+        return False, f"WebSocket communication error: {exc}"
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
+def _z2m_latest(events, topic):
+    """Parsed JSON payload of the newest event on a topic (raw text if not JSON), or None."""
+    for event in reversed(events):
+        if event.get("topic") == topic:
+            try:
+                return json.loads(event.get("payload"))
+            except (TypeError, ValueError):
+                return event.get("payload")
+    return None
+
+
+def _z2m_devices(base_topic):
+    """Return (ok, device_list_or_error) from Zigbee2MQTT's retained device list."""
+    topic = f"{base_topic}/bridge/devices"
+    ok, events = _ha_mqtt_session([topic], 8, stop_when=lambda ev: any(e["topic"] == topic for e in ev))
+    if not ok:
+        return False, events
+    devices = _z2m_latest(events, topic)
+    if not isinstance(devices, list):
+        return False, (
+            f"No device list received on {topic}. Check that Zigbee2MQTT is running, that "
+            f"base_topic is right (currently {base_topic!r}), and that Home Assistant's MQTT "
+            f"integration is connected."
+        )
+    return True, devices
+
+
+def _z2m_find_device(devices, device):
+    """Match by friendly name, IEEE address, or a unique part of the name. Returns (dev, error)."""
+    wanted = device.strip().lower()
+    exact = [d for d in devices if str(d.get("friendly_name", "")).lower() == wanted
+             or str(d.get("ieee_address", "")).lower() == wanted]
+    if len(exact) == 1:
+        return exact[0], None
+    partial = [d for d in devices if wanted in str(d.get("friendly_name", "")).lower()]
+    if len(partial) == 1:
+        return partial[0], None
+    if not partial:
+        return None, f"No Zigbee2MQTT device matches {device!r}. Use list_z2m_devices to see names."
+    names = ", ".join(str(d.get("friendly_name")) for d in partial[:10])
+    return None, f"{device!r} matches more than one device: {names}. Use the exact name."
+
+
+@mcp.tool()
+def get_z2m_bridge_info(base_topic: str = "zigbee2mqtt") -> str:
+    """Show Zigbee2MQTT's version, coordinator, log level, OTA settings and online state.
+
+    Read-only. Reads the retained bridge/info and bridge/state messages through
+    Home Assistant's MQTT connection. base_topic is Zigbee2MQTT's MQTT base
+    topic (default "zigbee2mqtt").
+    """
+    info_topic = f"{base_topic}/bridge/info"
+    state_topic = f"{base_topic}/bridge/state"
+    ok, events = _ha_mqtt_session(
+        [info_topic, state_topic], 8,
+        stop_when=lambda ev: {e["topic"] for e in ev} >= {info_topic, state_topic},
+    )
+    if not ok:
+        return f"Could not read Zigbee2MQTT bridge info: {events}"
+    info = _z2m_latest(events, info_topic)
+    state = _z2m_latest(events, state_topic)
+    if not isinstance(info, dict):
+        return (
+            f"No bridge info received on {info_topic}. Check that Zigbee2MQTT is running and "
+            f"base_topic is right (currently {base_topic!r})."
+        )
+    if isinstance(state, dict):
+        state = state.get("state")
+    config = info.get("config") or {}
+    coordinator = info.get("coordinator") or {}
+    lines = [
+        f"Zigbee2MQTT {info.get('version')} (commit {info.get('commit')}), bridge state: {state}",
+        f"Coordinator: {coordinator.get('type')} {json.dumps(coordinator.get('meta', {}), default=str)}",
+        f"Log level: {info.get('log_level')}, permit_join: {info.get('permit_join')}",
+        f"OTA config: {json.dumps(config.get('ota', {}), default=str)}",
+        f"Restart required: {info.get('restart_required', False)}",
+    ]
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def list_z2m_devices(contains: str = "", base_topic: str = "zigbee2mqtt") -> str:
+    """List Zigbee2MQTT devices with type, model, power source and OTA support.
+
+    contains is an optional case-insensitive filter on name, model, vendor or
+    IEEE address. Read-only. "OTA yes" means Zigbee2MQTT says this model can
+    receive firmware updates through it; "OTA no" explains a missing Update tab.
+    """
+    ok, devices = _z2m_devices(base_topic)
+    if not ok:
+        return devices
+    needle = contains.strip().lower()
+    rows = []
+    for d in devices:
+        definition = d.get("definition") or {}
+        haystack = " ".join(str(x) for x in (
+            d.get("friendly_name"), d.get("ieee_address"), definition.get("model"), definition.get("vendor"),
+        )).lower()
+        if needle and needle not in haystack:
+            continue
+        ota = "n/a" if d.get("type") == "Coordinator" else ("yes" if definition.get("supports_ota") else "no")
+        rows.append(
+            f"{d.get('friendly_name')} | {d.get('type')} | {definition.get('vendor', '?')} {definition.get('model', d.get('model_id', '?'))}"
+            f" | {d.get('power_source', '?')} | OTA {ota} | {d.get('ieee_address')}"
+            + ("" if d.get("supported", True) else " | UNSUPPORTED")
+            + (" | DISABLED" if d.get("disabled") else "")
+        )
+    if not rows:
+        return f"No Zigbee2MQTT devices found{' matching ' + repr(contains) if needle else ''}."
+    rows.sort(key=str.lower)
+    return f"{len(rows)} device(s):\n" + "\n".join(rows)
+
+
+@mcp.tool()
+def get_z2m_device(device: str, base_topic: str = "zigbee2mqtt") -> str:
+    """Show one Zigbee2MQTT device in detail, including its firmware and update state.
+
+    device is the friendly name, the IEEE address, or a unique part of the name.
+    Shows model, vendor, power source, interview status, firmware identifiers,
+    whether Zigbee2MQTT supports OTA for it, and the latest state message
+    (which includes the update block when Zigbee2MQTT publishes one). Read-only.
+    """
+    ok, devices = _z2m_devices(base_topic)
+    if not ok:
+        return devices
+    dev, error = _z2m_find_device(devices, device)
+    if error:
+        return error
+    definition = dev.get("definition") or {}
+    summary = {
+        "friendly_name": dev.get("friendly_name"),
+        "ieee_address": dev.get("ieee_address"),
+        "network_address": dev.get("network_address"),
+        "type": dev.get("type"),
+        "power_source": dev.get("power_source"),
+        "manufacturer": dev.get("manufacturer"),
+        "model_id": dev.get("model_id"),
+        "software_build_id": dev.get("software_build_id"),
+        "date_code": dev.get("date_code"),
+        "supported": dev.get("supported"),
+        "disabled": dev.get("disabled"),
+        "interview_completed": dev.get("interview_completed"),
+        "interviewing": dev.get("interviewing"),
+        "definition": {
+            "vendor": definition.get("vendor"),
+            "model": definition.get("model"),
+            "description": definition.get("description"),
+            "supports_ota": definition.get("supports_ota"),
+        },
+    }
+    state_topic = f"{base_topic}/{dev.get('friendly_name')}"
+    ok, events = _ha_mqtt_session([state_topic], 4, stop_when=lambda ev: any(e["topic"] == state_topic for e in ev))
+    state = _z2m_latest(events, state_topic) if ok else None
+    text = "DEVICE\n" + json.dumps(summary, indent=2, default=str)
+    if isinstance(state, dict):
+        text += "\n\nLATEST STATE\n" + json.dumps(state, indent=2, default=str)
+    else:
+        text += "\n\nLATEST STATE\nNone received (Zigbee2MQTT may not retain device state, or the device has not reported)."
+    return text
+
+
+@mcp.tool()
+def check_z2m_device_update(device: str, base_topic: str = "zigbee2mqtt") -> str:
+    """Ask Zigbee2MQTT whether a firmware update is available for one device.
+
+    device is the friendly name, IEEE address, or a unique part of the name.
+    This only CHECKS; it does not install anything. It sends Zigbee2MQTT's
+    bridge/request/device/ota_update/check request and returns the reply, or
+    Zigbee2MQTT's error message, which is often the real reason an update
+    cannot start. Battery devices may need to be woken (press their button)
+    for the check to succeed.
+    """
+    import time
+
+    ok, devices = _z2m_devices(base_topic)
+    if not ok:
+        return devices
+    dev, error = _z2m_find_device(devices, device)
+    if error:
+        return error
+    definition = dev.get("definition") or {}
+    if not definition.get("supports_ota"):
+        return (
+            f"{dev.get('friendly_name')}: Zigbee2MQTT reports that this model "
+            f"({definition.get('vendor', '?')} {definition.get('model', '?')}) does not support OTA updates, "
+            f"so no check was sent."
+        )
+    response_topic = f"{base_topic}/bridge/response/device/ota_update/check"
+    transaction = f"claude-{int(time.time())}"
+    request = json.dumps({"id": dev.get("friendly_name"), "transaction": transaction})
+
+    def got_reply(events):
+        for e in events:
+            if e["topic"] == response_topic:
+                try:
+                    if json.loads(e["payload"]).get("transaction") == transaction:
+                        return True
+                except (TypeError, ValueError, AttributeError):
+                    pass
+        return False
+
+    ok, events = _ha_mqtt_session(
+        [response_topic], 30,
+        publish=(f"{base_topic}/bridge/request/device/ota_update/check", request),
+        stop_when=got_reply,
+    )
+    if not ok:
+        return f"Could not send the check request: {events}"
+    for e in events:
+        if e["topic"] != response_topic:
+            continue
+        try:
+            reply = json.loads(e["payload"])
+        except (TypeError, ValueError):
+            continue
+        if reply.get("transaction") == transaction:
+            return f"Reply for {dev.get('friendly_name')}:\n" + json.dumps(reply, indent=2, default=str)
+    return (
+        f"No reply from Zigbee2MQTT within 30 seconds for {dev.get('friendly_name')}. "
+        f"If it is a battery device, press its button to wake it and try again."
+    )
+
+
+@mcp.tool()
+def watch_z2m_log(seconds: int = 20, contains: str = "", level: str = "", base_topic: str = "zigbee2mqtt") -> str:
+    """Listen to Zigbee2MQTT's live log for a short time and return what it said.
+
+    Start this, THEN do the thing you want to see (for example click Update on a
+    device), because it only captures messages published while it is listening.
+    seconds is how long to listen (1 to 45, default 20). contains is an optional
+    case-insensitive filter, e.g. a device name or "ota". level is an optional
+    minimum-style filter: "error", "warning", "info" or "debug" returns only
+    that exact level. Read-only. For history, use get_ha_addon_logs instead.
+    """
+    listen = max(1, min(int(seconds), 45))
+    topic = f"{base_topic}/bridge/logging"
+    ok, events = _ha_mqtt_session([topic], listen)
+    if not ok:
+        return f"Could not listen to the Zigbee2MQTT log: {events}"
+    needle = contains.strip().lower()
+    wanted_level = level.strip().lower()
+    lines = []
+    for e in events:
+        if e.get("topic") != topic:
+            continue
+        try:
+            payload = json.loads(e["payload"])
+            text = str(payload.get("message", e["payload"]))
+            lvl = str(payload.get("level", "?"))
+        except (TypeError, ValueError, AttributeError):
+            text, lvl = str(e.get("payload")), "?"
+        if wanted_level and lvl.lower() != wanted_level:
+            continue
+        if needle and needle not in text.lower():
+            continue
+        lines.append(f"[{lvl}] {text}")
+    if not lines:
+        return (
+            f"Listened for {listen} seconds and saw no matching Zigbee2MQTT log messages. "
+            f"(Zigbee2MQTT only publishes log messages at or above its configured log level; "
+            f"use get_z2m_bridge_info to see it.)"
+        )
+    return f"{len(lines)} log message(s) in {listen} seconds:\n" + "\n".join(lines)
+
+
+# -----------------------------------------------------------------------
 # Entry point.
 #
 # transport="stdio" means this process communicates with its client
